@@ -130,7 +130,7 @@ class NATSStore(KeyValueStore, Strict):
         async def list_keys():
             try:
                 return await self._store.keys()
-            except Exception:
+            except nats.js.errors.APIError:
                 return []
 
         nats_keys = self._run_async(list_keys())
@@ -164,7 +164,7 @@ class NATSStore(KeyValueStore, Strict):
                         entry = await self._store.get(key)
                         if entry:
                             values_list.append(entry.value)
-                except Exception:
+                except nats.js.errors.APIError:
                     pass
                 return values_list
 
@@ -192,7 +192,7 @@ class NATSStore(KeyValueStore, Strict):
                     entry = await self._store.get(key)
                     if entry:
                         items_list.append((key, entry.value))
-            except Exception:
+            except nats.js.errors.APIError:
                 pass
             return items_list
 
@@ -247,7 +247,7 @@ class NATSStore(KeyValueStore, Strict):
                         decoded_key = self._decode_key_from_nats(key)
                         decoded_key = self.decode_key(decoded_key)
                         return (decoded_key, self.decode_value(entry.value))
-            except Exception:
+            except nats.js.errors.APIError:
                 pass
             raise KeyError("popitem(): bucket is empty")
 
@@ -281,7 +281,7 @@ class NATSStore(KeyValueStore, Strict):
                 for key in keys_list:
                     await self._store.delete(key)
                     count += 1
-            except Exception:
+            except nats.js.errors.APIError:
                 pass
             return count
 
@@ -398,11 +398,9 @@ class NATSStore(KeyValueStore, Strict):
             try:
                 await self._store.create(nats_key, encoded_value)
                 return True
-            except Exception as exc:
-                cls_name = type(exc).__name__
-                if cls_name in ("KeyWrongLastSequenceError", "KeyExistsError", "BadRequestError"):
-                    return False
-                raise
+            except (nats.js.errors.KeyWrongLastSequenceError,
+                    nats.js.errors.BadRequestError):
+                return False
 
         return self._run_async(create_only())
 
@@ -410,10 +408,17 @@ class NATSStore(KeyValueStore, Strict):
         """
         Atomically replace value only if current value matches expected.
 
+        Optimistic concurrency: reads the current entry's revision, compares
+        the encoded value, updates with `last=revision`. NATS rejects the
+        update if another writer bumped the revision in between, so the swap
+        fails cleanly. Guards a single key only — not a multi-key transaction
+        primitive.
+
         :param key: Key to update.
         :param expected: Value currently expected to be stored under key.
         :param new: New value to write if expected matches.
-        :return: True if swap succeeded, False if current value differed or key was missing.
+        :return: True if swap succeeded, False if current value differed,
+                 key was missing, or a concurrent writer bumped the revision.
         """
         nats_key = self._encode_key_for_nats(self.encode_key(key))
         encoded_new = self.encode_value(new)
@@ -429,11 +434,9 @@ class NATSStore(KeyValueStore, Strict):
             try:
                 await self._store.update(nats_key, encoded_new, last=entry.revision)
                 return True
-            except Exception as exc:
-                cls_name = type(exc).__name__
-                if cls_name in ("KeyWrongLastSequenceError", "BadRequestError"):
-                    return False
-                raise
+            except (nats.js.errors.KeyWrongLastSequenceError,
+                    nats.js.errors.BadRequestError):
+                return False
 
         return self._run_async(cas())
 
