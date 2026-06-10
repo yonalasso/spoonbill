@@ -297,8 +297,6 @@ class NATSStore(KeyValueStore, Strict):
             if not isinstance(key, str):
                 raise TypeError(f"strict mode requires string keys, got {type(key)}")
             return key
-        if isinstance(key, str):
-            return key.encode()
         return cloudpickle.dumps(key)
 
     def decode_key(self, key):
