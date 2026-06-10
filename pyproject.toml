@@ -37,6 +37,7 @@ unqlite = ["unqlite"]
 rocksdb = ["rocksdict"]
 speedb = ["speedict"]
 json = ["filelock", "cloudpathlib"]
+nats = ["nats-py"]
 
 [tool.setuptools]
 packages = ["spoonbill"]
