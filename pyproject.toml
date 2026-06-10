@@ -24,6 +24,7 @@ fsspec = "*"
 
 [tool.poetry.extras]
 redis = ["redis"]
+postgres = ["psycopg[binary]"]
 lmdbm = ["lmdbm"]
 pysos = ["pysos"]
 safetensors = ["safetensors"]
