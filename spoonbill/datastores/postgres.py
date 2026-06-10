@@ -20,7 +20,7 @@ class PostgresStore(KeyValueStore, Strict):
         """
         self._store = store
         self.strict = strict
-        self.as_string = False
+        self.as_string = False  # base Strict.encode() returns bytes when False — required for BYTEA columns
         self._table_name = None
 
     def _validate_table_name(self, table: str) -> bool:
@@ -265,11 +265,11 @@ class PostgresStore(KeyValueStore, Strict):
         return count
 
     def encode_key(self, key):
-        """Encode key to bytes. In strict mode, convert string to utf-8 bytes."""
+        """Encode key to bytes. Strict mode requires str input (utf-8 bytes out)."""
         if self.strict:
-            if isinstance(key, str):
-                return key.encode('utf-8')
-            return key
+            if not isinstance(key, str):
+                raise TypeError(f"strict mode requires string keys, got {type(key).__name__}")
+            return key.encode('utf-8')
         return self.encode(key)
 
     def decode_key(self, key):
@@ -281,11 +281,11 @@ class PostgresStore(KeyValueStore, Strict):
         return self.decode(key)
 
     def encode_value(self, value):
-        """Encode value to bytes. In strict mode, convert string to utf-8 bytes."""
+        """Encode value to bytes. Strict mode requires str input (utf-8 bytes out)."""
         if self.strict:
-            if isinstance(value, str):
-                return value.encode('utf-8')
-            return value
+            if not isinstance(value, str):
+                raise TypeError(f"strict mode requires string values, got {type(value).__name__}")
+            return value.encode('utf-8')
         return self.encode(value)
 
     def decode_value(self, value):
@@ -359,3 +359,14 @@ class PostgresStore(KeyValueStore, Strict):
         connection.commit()
 
         return store
+
+    def close(self) -> None:
+        """Close the underlying psycopg connection. Safe to call multiple times."""
+        if self._store is not None and not self._store.closed:
+            self._store.close()
+
+    def __enter__(self) -> "PostgresStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
