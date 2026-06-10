@@ -115,9 +115,7 @@ class NATSStore(KeyValueStore, Strict):
     def __len__(self):
         """Return count of keys in NATS bucket."""
         async def count():
-            keys_list = []
-            async for key in (await self._store.keys()):
-                keys_list.append(key)
+            keys_list = await self._store.keys()
             return len(keys_list)
 
         return self._run_async(count())
@@ -129,13 +127,10 @@ class NATSStore(KeyValueStore, Strict):
         Pattern matching not yet implemented for NATS.
         """
         async def list_keys():
-            keys_list = []
             try:
-                async for key in (await self._store.keys()):
-                    keys_list.append(key)
+                return await self._store.keys()
             except Exception:
-                pass
-            return keys_list
+                return []
 
         nats_keys = self._run_async(list_keys())
         for i, nats_key in enumerate(nats_keys):
@@ -163,7 +158,8 @@ class NATSStore(KeyValueStore, Strict):
             async def list_values():
                 values_list = []
                 try:
-                    async for key in (await self._store.keys()):
+                    keys_list = await self._store.keys()
+                    for key in keys_list:
                         entry = await self._store.get(key)
                         if entry:
                             values_list.append(entry.value)
@@ -190,7 +186,8 @@ class NATSStore(KeyValueStore, Strict):
         async def list_items():
             items_list = []
             try:
-                async for key in (await self._store.keys()):
+                keys_list = await self._store.keys()
+                for key in keys_list:
                     entry = await self._store.get(key)
                     if entry:
                         items_list.append((key, entry.value))
@@ -241,7 +238,8 @@ class NATSStore(KeyValueStore, Strict):
         """Remove and return an arbitrary (key, value) pair."""
         async def pop_one():
             try:
-                async for key in (await self._store.keys()):
+                keys_list = await self._store.keys()
+                for key in keys_list:
                     entry = await self._store.get(key)
                     await self._store.delete(key)
                     if entry:
@@ -278,7 +276,8 @@ class NATSStore(KeyValueStore, Strict):
         async def purge():
             count = 0
             try:
-                async for key in (await self._store.keys()):
+                keys_list = await self._store.keys()
+                for key in keys_list:
                     await self._store.delete(key)
                     count += 1
             except Exception:
@@ -316,6 +315,34 @@ class NATSStore(KeyValueStore, Strict):
         if isinstance(key, str):
             return key
         return key
+
+    def encode_value(self, value):
+        """
+        Encode value for NATS storage.
+
+        Strict mode: string to UTF-8 bytes.
+        Non-strict: cloudpickle to bytes.
+        """
+        if self.strict:
+            if isinstance(value, str):
+                return value.encode('utf-8')
+            raise TypeError(f"strict mode requires string values, got {type(value)}")
+        return self.encode(value)
+
+    def decode_value(self, value):
+        """
+        Decode value from NATS storage.
+
+        Strict mode: UTF-8 bytes to string.
+        Non-strict: cloudpickle bytes to original type.
+        """
+        if value is None:
+            return None
+        if self.strict:
+            if isinstance(value, bytes):
+                return value.decode('utf-8')
+            return value
+        return self.decode(value)
 
     @classmethod
     def open(cls, url: str = NATS_DEFAULT_URL, bucket: str = NATS_DEFAULT_BUCKET,
