@@ -1,6 +1,7 @@
 import base64
 import asyncio
 import typing
+from datetime import timedelta
 
 import cloudpickle
 import nats
@@ -71,7 +72,7 @@ class NATSStore(KeyValueStore, Strict):
             try:
                 entry = await self._store.get(nats_key)
                 return entry.value if entry else None
-            except nats.errors.NotFoundError:
+            except nats.js.errors.KeyNotFoundError:
                 return None
 
         value = self._run_async(get())
@@ -98,7 +99,7 @@ class NATSStore(KeyValueStore, Strict):
             try:
                 await self._store.get(nats_key)
                 return True
-            except nats.errors.NotFoundError:
+            except nats.js.errors.KeyNotFoundError:
                 return False
 
         return self._run_async(check())
@@ -212,7 +213,7 @@ class NATSStore(KeyValueStore, Strict):
             try:
                 entry = await self._store.get(nats_key)
                 return entry.value if entry else None
-            except nats.errors.NotFoundError:
+            except nats.js.errors.KeyNotFoundError:
                 return None
 
         value = self._run_async(fetch())
@@ -344,7 +345,8 @@ class NATSStore(KeyValueStore, Strict):
 
     @classmethod
     def open(cls, url: str = NATS_DEFAULT_URL, bucket: str = NATS_DEFAULT_BUCKET,
-             strict: bool = False, **kwargs) -> "NATSStore":
+             strict: bool = False, ttl: typing.Optional[timedelta] = None,
+             **kwargs) -> "NATSStore":
         """
         Open a NATS JetStream KV bucket and return a NATSStore instance.
 
@@ -353,15 +355,21 @@ class NATSStore(KeyValueStore, Strict):
         :param url: NATS server URL (default: nats://localhost:4222).
         :param bucket: KV bucket name (default: spoonbill).
         :param strict: If False, use cloudpickle encoding. If True, string-only. Default: False.
-        :param kwargs: Additional options passed to NATS.
+        :param ttl: Bucket-wide max age for keys. Bucket-level only — applies to every key in the
+                    bucket and is fixed at bucket creation time. Ignored if the bucket already exists.
+        :param kwargs: Additional options passed to nats.connect().
         :return: NATSStore instance.
         """
+        config_kwargs: typing.Dict[str, typing.Any] = {"bucket": bucket}
+        if ttl is not None:
+            config_kwargs["ttl"] = ttl.total_seconds()
+
         async def connect_and_open():
             nc = await nats.connect(url, **kwargs)
             js = nc.jetstream()
             try:
-                kv = await js.create_key_value(nats.js.api.KeyValueConfig(bucket=bucket))
-            except nats.js.errors.BucketExistsError:
+                kv = await js.create_key_value(nats.js.api.KeyValueConfig(**config_kwargs))
+            except nats.js.errors.APIError:
                 kv = await js.key_value(bucket)
             return nc, kv
 
@@ -374,6 +382,60 @@ class NATSStore(KeyValueStore, Strict):
         except Exception:
             loop.close()
             raise
+
+    def add(self, key, value) -> bool:
+        """
+        Set value only if key does not exist.
+
+        :param key: Key to add.
+        :param value: Value to store.
+        :return: True if newly added, False if key already existed.
+        """
+        nats_key = self._encode_key_for_nats(self.encode_key(key))
+        encoded_value = self.encode_value(value)
+
+        async def create_only():
+            try:
+                await self._store.create(nats_key, encoded_value)
+                return True
+            except Exception as exc:
+                cls_name = type(exc).__name__
+                if cls_name in ("KeyWrongLastSequenceError", "KeyExistsError", "BadRequestError"):
+                    return False
+                raise
+
+        return self._run_async(create_only())
+
+    def check_and_set(self, key, expected, new) -> bool:
+        """
+        Atomically replace value only if current value matches expected.
+
+        :param key: Key to update.
+        :param expected: Value currently expected to be stored under key.
+        :param new: New value to write if expected matches.
+        :return: True if swap succeeded, False if current value differed or key was missing.
+        """
+        nats_key = self._encode_key_for_nats(self.encode_key(key))
+        encoded_new = self.encode_value(new)
+        encoded_expected = self.encode_value(expected)
+
+        async def cas():
+            try:
+                entry = await self._store.get(nats_key)
+            except nats.js.errors.KeyNotFoundError:
+                return False
+            if entry is None or entry.value != encoded_expected:
+                return False
+            try:
+                await self._store.update(nats_key, encoded_new, last=entry.revision)
+                return True
+            except Exception as exc:
+                cls_name = type(exc).__name__
+                if cls_name in ("KeyWrongLastSequenceError", "BadRequestError"):
+                    return False
+                raise
+
+        return self._run_async(cas())
 
     def close(self):
         """Close NATS connection and event loop."""

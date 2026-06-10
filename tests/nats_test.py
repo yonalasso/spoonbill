@@ -1,3 +1,7 @@
+import time
+import uuid
+from datetime import timedelta
+
 import pytest
 from spoonbill.datastores.nats import NATSStore
 
@@ -82,4 +86,56 @@ def test_nats_strict():
         with pytest.raises(TypeError):
             store[1] = "value"
     finally:
+        store.close()
+
+
+def test_nats_add():
+    """add() returns True on first insert, False when key already exists."""
+    bucket = f"spoonbill_test_add_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        assert store.add("k1", "v1") is True
+        assert store["k1"] == "v1"
+        assert store.add("k1", "v2") is False
+        assert store["k1"] == "v1"
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_check_and_set():
+    """check_and_set() swaps atomically only when current value matches expected."""
+    bucket = f"spoonbill_test_cas_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        assert store.check_and_set("missing", "x", "y") is False
+
+        store["counter"] = 5
+        assert store.check_and_set("counter", 4, 99) is False
+        assert store["counter"] == 5
+        assert store.check_and_set("counter", 5, 6) is True
+        assert store["counter"] == 6
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_ttl():
+    """Bucket-wide TTL expires keys after max_age."""
+    bucket = f"spoonbill_test_ttl_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open(
+        "nats://localhost:4222",
+        bucket=bucket,
+        strict=False,
+        ttl=timedelta(seconds=1),
+    )
+    try:
+        store["fast"] = "gone"
+        assert store["fast"] == "gone"
+        time.sleep(2.5)
+        assert store.get("fast") is None
+    finally:
+        store._flush()
         store.close()
