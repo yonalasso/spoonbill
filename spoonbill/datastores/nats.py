@@ -440,6 +440,62 @@ class NATSStore(KeyValueStore, Strict):
 
         return self._run_async(cas())
 
+    def cas_set(self, key, patch: dict, max_retries: int = 10) -> dict:
+        """
+        Atomically merge `patch` into the dict stored at `key`.
+
+        Read-modify-write under NATS revision-based CAS. On revision
+        conflict (another writer bumped the key in between), re-reads and
+        retries up to `max_retries` times.
+
+        :param key: Key whose value will be merged.
+        :param patch: Dict to merge over current value via {**current, **patch}.
+        :param max_retries: Max attempts before giving up. Default 10.
+        :return: The merged dict actually persisted.
+        :raises TypeError: if `patch` is not a dict, or if the existing value
+                           at `key` is not a dict.
+        :raises RuntimeError: if `max_retries` is exhausted without success.
+        """
+        if not isinstance(patch, dict):
+            raise TypeError(f"patch must be dict, got {type(patch)}")
+
+        nats_key = self._encode_key_for_nats(self.encode_key(key))
+
+        async def cas_merge():
+            for attempt in range(max_retries):
+                try:
+                    entry = await self._store.get(nats_key)
+                except nats.js.errors.KeyNotFoundError:
+                    entry = None
+
+                if entry is None:
+                    merged = dict(patch)
+                    encoded_merged = self.encode_value(merged)
+                    try:
+                        await self._store.create(nats_key, encoded_merged)
+                        return merged
+                    except (nats.js.errors.KeyWrongLastSequenceError,
+                            nats.js.errors.BadRequestError):
+                        continue
+
+                current = self.decode_value(entry.value)
+                if not isinstance(current, dict):
+                    raise TypeError(f"existing value must be dict, got {type(current)}")
+
+                merged = {**current, **patch}
+                encoded_merged = self.encode_value(merged)
+
+                try:
+                    await self._store.update(nats_key, encoded_merged, last=entry.revision)
+                    return merged
+                except (nats.js.errors.KeyWrongLastSequenceError,
+                        nats.js.errors.BadRequestError):
+                    continue
+
+            raise RuntimeError(f"cas_set exhausted {max_retries} retries for key {key}")
+
+        return self._run_async(cas_merge())
+
     def close(self):
         """Close NATS connection and event loop."""
         if self._nc is not None:

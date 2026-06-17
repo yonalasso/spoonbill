@@ -1,8 +1,11 @@
 import time
 import uuid
+import threading
 from datetime import timedelta
+from unittest import mock
 
 import pytest
+import nats.js.errors
 from spoonbill.datastores.nats import NATSStore
 
 
@@ -138,4 +141,124 @@ def test_nats_ttl():
         assert store.get("fast") is None
     finally:
         store._flush()
+        store.close()
+
+
+def test_nats_cas_set_creates_when_missing():
+    """cas_set on missing key creates with patch dict."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        result = store.cas_set("k", {"a": 1})
+        assert result == {"a": 1}
+        assert store["k"] == {"a": 1}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_cas_set_merges_existing():
+    """cas_set merges patch into existing dict."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        store["k"] = {"a": 1}
+        result = store.cas_set("k", {"b": 2})
+        assert result == {"a": 1, "b": 2}
+        assert store["k"] == {"a": 1, "b": 2}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_cas_set_overwrites_keys_in_patch():
+    """cas_set patch keys overwrite existing keys."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        store["k"] = {"a": 1}
+        result = store.cas_set("k", {"a": 99})
+        assert result == {"a": 99}
+        assert store["k"] == {"a": 99}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_cas_set_rejects_non_dict_patch():
+    """cas_set raises TypeError if patch is not dict."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        with pytest.raises(TypeError):
+            store.cas_set("k", "not-a-dict")
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_cas_set_rejects_non_dict_existing():
+    """cas_set raises TypeError if existing value is not dict."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        store["k"] = "string"
+        with pytest.raises(TypeError):
+            store.cas_set("k", {"a": 1})
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_nats_cas_set_retries_on_concurrent_write():
+    """cas_set retries and merges when another writer interferes."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store1 = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    store2 = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store1._flush()
+
+        def interleave_write():
+            time.sleep(0.1)
+            store2["k"] = {"b": 2}
+
+        thread = threading.Thread(target=interleave_write)
+        thread.start()
+
+        result = store1.cas_set("k", {"a": 1})
+        thread.join()
+
+        assert "a" in result and "b" in result
+        final = store1["k"]
+        assert "a" in final and "b" in final
+        store1._flush()
+    finally:
+        store1.close()
+        store2.close()
+
+
+def test_nats_cas_set_exhausts_max_retries():
+    """cas_set raises RuntimeError when max_retries exceeded."""
+    bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
+    store = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
+    try:
+        store._flush()
+        store["k"] = {"x": 1}
+
+        original_update = store._store.update
+
+        async def failing_update(*args, **kwargs):
+            raise nats.js.errors.KeyWrongLastSequenceError("conflict")
+
+        with mock.patch.object(store._store, "update", side_effect=failing_update):
+            with pytest.raises(RuntimeError):
+                store.cas_set("k", {"a": 1}, max_retries=3)
+
+        store._flush()
+    finally:
         store.close()
