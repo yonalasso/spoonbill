@@ -216,26 +216,33 @@ def test_nats_cas_set_rejects_non_dict_existing():
 
 
 def test_nats_cas_set_retries_on_concurrent_write():
-    """cas_set retries and merges when another writer interferes."""
+    """Two concurrent cas_set patches converge — proves retry-on-revision-conflict works.
+
+    Both writers race against the same key. NATS lets only one update(last=rev)
+    win per revision; the loser sees KeyWrongLastSequenceError, re-reads the
+    bumped revision (which now contains the winner's patch) and re-applies its
+    own patch on top. Final dict must contain BOTH patches.
+    """
     bucket = f"spoonbill_test_cas_set_{uuid.uuid4().hex[:8]}"
     store1 = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
     store2 = NATSStore.open("nats://localhost:4222", bucket=bucket, strict=False)
     try:
         store1._flush()
+        store1["k"] = {}  # seed so cas_set hits the merge path, not create
 
-        def interleave_write():
-            time.sleep(0.1)
-            store2["k"] = {"b": 2}
+        results = {}
 
-        thread = threading.Thread(target=interleave_write)
-        thread.start()
+        def worker(name, store, patch):
+            results[name] = store.cas_set("k", patch)
 
-        result = store1.cas_set("k", {"a": 1})
-        thread.join()
+        t1 = threading.Thread(target=worker, args=("a", store1, {"a": 1}))
+        t2 = threading.Thread(target=worker, args=("b", store2, {"b": 2}))
+        t1.start(); t2.start()
+        t1.join(); t2.join()
 
-        assert "a" in result and "b" in result
         final = store1["k"]
-        assert "a" in final and "b" in final
+        assert final.get("a") == 1, f"missing 'a': {final}"
+        assert final.get("b") == 2, f"missing 'b': {final}"
         store1._flush()
     finally:
         store1.close()
