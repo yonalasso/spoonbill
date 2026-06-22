@@ -1,8 +1,15 @@
+import os
+import threading
+import uuid
+from unittest import mock
+
 import pytest
 from spoonbill.datastores.postgres import PostgresStore
 
 
-POSTGRES_URL = "postgresql://spoonbill:spoonbill@localhost:5432/spoonbill"
+POSTGRES_URL = os.environ.get(
+    "PG_URL", "postgresql://spoonbill:spoonbill@localhost:5432/spoonbill"
+)
 
 
 def test_postgres_open():
@@ -187,3 +194,139 @@ def test_postgres_check_and_set():
     assert store.check_and_set("counter", 5, 6) is True
     assert store["counter"] == 6
     store._flush()
+
+
+def _cas_table():
+    return f"spoonbill_cas_set_{uuid.uuid4().hex[:8]}"
+
+
+def test_postgres_cas_set_creates_when_missing():
+    """cas_set on empty table creates the key with the patch dict."""
+    store = PostgresStore.open(POSTGRES_URL, table=_cas_table(), strict=False)
+    try:
+        store._flush()
+        result = store.cas_set("k", {"a": 1})
+        assert result == {"a": 1}
+        assert store["k"] == {"a": 1}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_postgres_cas_set_merges_existing():
+    """cas_set merges patch into existing dict."""
+    store = PostgresStore.open(POSTGRES_URL, table=_cas_table(), strict=False)
+    try:
+        store._flush()
+        store["k"] = {"a": 1}
+        result = store.cas_set("k", {"b": 2})
+        assert result == {"a": 1, "b": 2}
+        assert store["k"] == {"a": 1, "b": 2}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_postgres_cas_set_overwrites_keys_in_patch():
+    """cas_set patch keys overwrite existing keys."""
+    store = PostgresStore.open(POSTGRES_URL, table=_cas_table(), strict=False)
+    try:
+        store._flush()
+        store["k"] = {"a": 1}
+        result = store.cas_set("k", {"a": 99})
+        assert result == {"a": 99}
+        assert store["k"] == {"a": 99}
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_postgres_cas_set_rejects_non_dict_patch():
+    """cas_set raises TypeError if patch is not dict."""
+    store = PostgresStore.open(POSTGRES_URL, table=_cas_table(), strict=False)
+    try:
+        store._flush()
+        with pytest.raises(TypeError):
+            store.cas_set("k", "not-a-dict")
+    finally:
+        store.close()
+
+
+def test_postgres_cas_set_rejects_non_dict_existing():
+    """cas_set raises TypeError if existing value is not a dict."""
+    store = PostgresStore.open(POSTGRES_URL, table=_cas_table(), strict=False)
+    try:
+        store._flush()
+        store["k"] = "string"
+        with pytest.raises(TypeError):
+            store.cas_set("k", {"a": 1})
+        store._flush()
+    finally:
+        store.close()
+
+
+def test_postgres_cas_set_retries_on_concurrent_write():
+    """Two concurrent cas_set patches converge — proves retry-on-conflict works.
+
+    Each writer races against the same row. Postgres atomically accepts only
+    one UPDATE-WHERE-value per state; the loser sees rowcount=0, re-reads the
+    winner's row and re-applies its own patch on top. Final dict must contain
+    BOTH patches.
+    """
+    table = _cas_table()
+    store1 = PostgresStore.open(POSTGRES_URL, table=table, strict=False)
+    store2 = PostgresStore.open(POSTGRES_URL, table=table, strict=False)
+    try:
+        store1._flush()
+        store1["k"] = {}  # seed so cas_set hits the merge path
+
+        results = {}
+
+        def worker(name, store, patch):
+            results[name] = store.cas_set("k", patch)
+
+        t1 = threading.Thread(target=worker, args=("a", store1, {"a": 1}))
+        t2 = threading.Thread(target=worker, args=("b", store2, {"b": 2}))
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+
+        final = store1["k"]
+        assert final.get("a") == 1, f"missing 'a': {final}"
+        assert final.get("b") == 2, f"missing 'b': {final}"
+        store1._flush()
+    finally:
+        store1.close()
+        store2.close()
+
+
+def test_postgres_cas_set_exhausts_max_retries():
+    """cas_set raises RuntimeError when a sneaky writer mutates between every attempt.
+
+    Wraps the store's `cursor()` to inject a write from a second connection
+    before returning the real cursor. Every SELECT sees a fresh value, every
+    UPDATE-WHERE-value finds the row has moved on → rowcount=0 → retry. After
+    `max_retries=3`, cas_set raises RuntimeError.
+    """
+    table = _cas_table()
+    store = PostgresStore.open(POSTGRES_URL, table=table, strict=False)
+    sneak = PostgresStore.open(POSTGRES_URL, table=table, strict=False)
+    try:
+        store._flush()
+        store["k"] = {"x": 0}
+
+        bump = {"n": 0}
+
+        def bumped_cursor(*args, **kwargs):
+            bump["n"] += 1
+            sneak["k"] = {"x": bump["n"]}
+            return original(*args, **kwargs)
+
+        original = store._store.cursor
+
+        with mock.patch.object(store._store, "cursor", side_effect=bumped_cursor):
+            with pytest.raises(RuntimeError):
+                store.cas_set("k", {"a": 1}, max_retries=3)
+        store._flush()
+    finally:
+        store.close()
+        sneak.close()

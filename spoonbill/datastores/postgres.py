@@ -50,6 +50,69 @@ class PostgresStore(KeyValueStore, Strict):
         self._store.commit()
         return rowcount == 1
 
+    def cas_set(self, key, patch: dict, max_retries: int = 10) -> dict:
+        """
+        Atomically merge `patch` into the dict stored at `key`.
+
+        Read-modify-write under Postgres value-CAS:
+        `UPDATE ... SET value = %s WHERE key = %s AND value = %s`.
+        The WHERE-value compares against the EXACT bytes returned by SELECT
+        (not a re-encoded copy), so the contract is literally "row hasn't
+        changed since we read it". On rowcount=0 (another writer wrote in
+        between), re-reads and retries up to `max_retries` times.
+
+        :param key: Key whose value will be merged.
+        :param patch: Dict to merge over current value via {**current, **patch}.
+        :param max_retries: Max attempts before giving up. Default 10.
+        :return: The merged dict actually persisted.
+        :raises TypeError: if `patch` is not a dict, or if the existing value
+                           at `key` is not a dict.
+        :raises RuntimeError: if `max_retries` is exhausted without success.
+        """
+        if not isinstance(patch, dict):
+            raise TypeError(f"patch must be dict, got {type(patch).__name__}")
+
+        enc_key = self.encode_key(key)
+        select_sql = sql.SQL("SELECT value FROM {} WHERE key = %s").format(
+            sql.Identifier(self._table_name)
+        )
+        update_sql = sql.SQL(
+            "UPDATE {} SET value = %s WHERE key = %s AND value = %s"
+        ).format(sql.Identifier(self._table_name))
+
+        for _ in range(max_retries):
+            with self._store.cursor() as cur:
+                cur.execute(select_sql, (enc_key,))
+                row = cur.fetchone()
+            self._store.commit()
+
+            if row is None:
+                if self.add(key, dict(patch)):
+                    return dict(patch)
+                continue
+
+            enc_current = bytes(row[0])
+            current = self.decode_value(enc_current)
+            if not isinstance(current, dict):
+                raise TypeError(
+                    f"existing value at {key!r} is not a dict, got {type(current).__name__}"
+                )
+
+            merged = {**current, **patch}
+            enc_merged = self.encode_value(merged)
+
+            with self._store.cursor() as cur:
+                cur.execute(update_sql, (enc_merged, enc_key, enc_current))
+                rowcount = cur.rowcount
+            self._store.commit()
+
+            if rowcount == 1:
+                return merged
+
+        raise RuntimeError(
+            f"cas_set exhausted {max_retries} retries for key {key!r}"
+        )
+
     def check_and_set(self, key, expected, new) -> bool:
         """
         Atomically replace value only if current value matches expected.
